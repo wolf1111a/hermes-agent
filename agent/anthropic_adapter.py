@@ -844,6 +844,8 @@ def build_anthropic_bedrock_client(region: str):
     serves them with 1M natively.
 
     Auth uses the boto3 default credential chain (IAM roles, SSO, env vars).
+    When AWS_BEARER_TOKEN_BEDROCK is set, injects Authorization: Bearer
+    header instead of SigV4 signing (Bedrock API Key auth).
     """
     _anthropic_sdk = _get_anthropic_sdk()
     if _anthropic_sdk is None:
@@ -857,6 +859,30 @@ def build_anthropic_bedrock_client(region: str):
             "Upgrade with: pip install 'anthropic>=0.39.0'"
         )
     from httpx import Timeout
+
+    bearer_token = os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip()
+    if bearer_token:
+        # AnthropicBedrock SDK only supports SigV4 (IAM). When the user
+        # authenticates via a Bedrock API Key (bearer token), we subclass
+        # to inject Authorization: Bearer on every request instead.
+        import httpx
+
+        class _BearerBedrockClient(_anthropic_sdk.AnthropicBedrock):
+            """AnthropicBedrock subclass that uses Bearer token auth."""
+
+            def _prepare_request(self, request: httpx.Request) -> None:
+                # Skip the parent's SigV4 signing entirely
+                request.headers["Authorization"] = f"Bearer {bearer_token}"
+
+        return _BearerBedrockClient(
+            aws_region=region,
+            # Provide dummy credentials to prevent boto3 credential lookup
+            aws_access_key="unused",
+            aws_secret_key="unused",
+            timeout=Timeout(timeout=900.0, connect=10.0),
+            max_retries=0,
+            default_headers={"anthropic-beta": ",".join([*_COMMON_BETAS, _CONTEXT_1M_BETA])},
+        )
 
     return _anthropic_sdk.AnthropicBedrock(
         aws_region=region,
